@@ -1,6 +1,5 @@
-/* MF601SLT stock Android QMI read-only diagnostic.
- * Device-specific IDL versions verified from supplied ARM ELF binaries.
- * No NV writes, radio preference changes, or SIM changes.
+/* MF601SLT stock Android QMI diagnostic and explicit temporary preferences.
+ * Default invocation is read only. No direct DIAG NV writes.
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -16,6 +15,7 @@ typedef int (*init_fn)(void *,void *,ind_fn,void *,void *,void **);
 typedef int (*raw_fn)(void *,unsigned,void *,unsigned,void *,unsigned,unsigned *,unsigned);
 typedef int (*release_fn)(void *);
 
+static uint64_t reported_capability=0, reported_preference=0;
 static uint16_t u16(const unsigned char *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1]<<8);
 }
@@ -90,6 +90,30 @@ static int parse(const unsigned char *b,unsigned n,int dms,unsigned msg) {
                 printf("RF RADIO=%u BAND_CLASS=%u CHANNEL=%u\n",e[0],u16(e+1),u16(e+3));
             }
         }
+        if(!dms&&msg==0x0043&&t==0x13&&l>=19&&l==19u+10u*p[18]) {
+            printf("LTE SERVING EARFCN=%u PCI=%u TAC=%u\n",u16(p+10),u16(p+12),u16(p+4));
+            for(unsigned i=0;i<p[18];i++) {
+                const unsigned char *e=p+19+10*i;
+                printf("LTE CELL EARFCN=%u PCI=%u RSRP=%.1f RSRQ=%.1f RSSI=%.1f\n",
+                       u16(p+10),u16(e),(double)(int16_t)u16(e+4)/10,
+                       (double)(int16_t)u16(e+2)/10,(double)(int16_t)u16(e+6)/10);
+            }
+        }
+        if(!dms&&msg==0x0043&&t==0x14&&l>=2) {
+            unsigned pos=2;
+            for(unsigned i=0;i<p[1];i++) {
+                if(l-pos<6) {puts("TRUNCATED LTE FREQUENCY");break;}
+                unsigned ch=u16(p+pos), count=p[pos+5];pos+=6;
+                if(l-pos<10u*count) {puts("TRUNCATED LTE CELLS");break;}
+                for(unsigned j=0;j<count;j++) {
+                    const unsigned char *e=p+pos+10*j;
+                    printf("LTE NEIGHBOR EARFCN=%u PCI=%u RSRP=%.1f RSRQ=%.1f RSSI=%.1f\n",
+                           ch,u16(e),(double)(int16_t)u16(e+4)/10,
+                           (double)(int16_t)u16(e+2)/10,(double)(int16_t)u16(e+6)/10);
+                }
+                pos+=10u*count;
+            }
+        }
         if(!dms&&msg==0x004F&&t==0x14&&l==6) {
             printf("LTE RSSI=%d dBm RSRQ=%d dB RSRP=%d dBm SNR=%.1f dB\n",
                    (int)(int8_t)p[0],(int)(int8_t)p[1],(int)(int16_t)u16(p+2),
@@ -100,7 +124,10 @@ static int parse(const unsigned char *b,unsigned n,int dms,unsigned msg) {
     }
     if(result_seen!=1||!success){puts("QMI REQUEST FAILED");return 1;}
     if(!dms&&msg!=0x0034) return 0;
-    if(lte) mask(dms?"DMS LTE CAPABILITY":"NAS LTE PREFERENCE",lte);
+    if(lte) {
+        if(dms) reported_capability=u64(lte); else reported_preference=u64(lte);
+        mask(dms?"DMS LTE CAPABILITY":"NAS LTE PREFERENCE",lte);
+    }
     else puts("LTE MASK TLV NOT RETURNED");
     if(ext&&extlen>=2&&extlen==2+2u*u16(ext)){
         printf("DMS EXTENDED LTE BANDS:");
@@ -134,7 +161,7 @@ static int query(void *svc,get_any_fn any,init_fn init,raw_fn raw,
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     alarm(240);
-    puts("MF601SLT QMI PROBE v4 - DEFAULT READ ONLY");
+    puts("MF601SLT QMI PROBE v5 - DEFAULT READ ONLY");
     void *services=dlopen("/system/vendor/lib/libqmiservices.so",RTLD_NOW);
     if(!services){printf("LOAD SERVICES: %s\n",dlerror());return 2;}
     void *cci=dlopen("/system/vendor/lib/libqmi_cci.so",RTLD_NOW);
@@ -147,8 +174,28 @@ int main(int argc,char **argv) {
     release_fn release=(release_fn)dlsym(cci,"qmi_client_release");
     if(!dms||!nas||!any||!init||!raw||!release){puts("MISSING QMI EXPORT");return 2;}
     void *ns=nas(1,0x72,6);
-    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network]");return 2;}
+    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network | --band-b1 | --band-b3 | --band-b5 | --restore-bands]");return 2;}
     if(argc==2) {
+        if(!strcmp(argv[1],"--band-b1")||!strcmp(argv[1],"--band-b3")||
+           !strcmp(argv[1],"--band-b5")||!strcmp(argv[1],"--restore-bands")) {
+            const uint64_t factory=0x95ULL;
+            int restore=!strcmp(argv[1],"--restore-bands");
+            uint64_t target=restore?factory:!strcmp(argv[1],"--band-b1")?1ULL:!strcmp(argv[1],"--band-b3")?4ULL:16ULL;
+            if(query(dms(1,0x24,6),any,init,raw,release,0x0045,1,"DMS CHECK CAPABILITY",NULL,0,5000)) return 1;
+            if(query(ns,any,init,raw,release,0x0034,0,"NAS CHECK CURRENT PREFERENCE",NULL,0,5000)) return 1;
+            if((reported_preference&~factory)||(!restore&&(target&~reported_capability))) {
+                puts("REFUSED: unsupported target or unexpected existing mask");return 1;
+            }
+            if(reported_preference==target) {puts("BAND MASK ALREADY SET");return 0;}
+            unsigned char req[]={0x15,8,0,0,0,0,0,0,0,0,0,0x17,1,0,0};
+            for(unsigned i=0;i<8;i++) req[3+i]=(unsigned char)(target>>(8*i));
+            puts("Temporary LTE band preference; service may be interrupted. No direct NV write.");
+            int rc=query(ns,any,init,raw,release,0x0033,0,"NAS SET TEMPORARY BANDS",req,sizeof(req),15000);
+            if(rc) return rc;
+            if(query(ns,any,init,raw,release,0x0034,0,"NAS VERIFY BAND PREFERENCE",NULL,0,5000))return 1;
+            if(reported_preference!=target) {puts("REQUESTED MASK NOT APPLIED; use --restore-bands");return 1;}
+            puts("BAND MASK VERIFIED");return 0;
+        }
         if(!strcmp(argv[1],"--scan")||!strcmp(argv[1],"--scan-lte")) {
             unsigned char req[]={0x10,1,0,4};
             unsigned len=!strcmp(argv[1],"--scan-lte")?sizeof(req):0;
