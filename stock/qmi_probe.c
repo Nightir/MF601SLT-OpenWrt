@@ -65,6 +65,16 @@ static int parse(const unsigned char *b,unsigned n,int dms,unsigned msg) {
                 printf("PLMN=%03u-%02u RADIO=%u\n",u16(e),u16(e+2),e[4]);
             }
         }
+        if(!dms&&msg==0x0034&&t==0x16&&l==1)
+            printf("NETWORK SELECTION=%s\n",p[0]==0?"AUTO":p[0]==1?"MANUAL":"UNKNOWN");
+        if(!dms&&msg==0x0034&&t==0x1B&&l==5)
+            printf("MANUAL PLMN=%03u-%02u\n",u16(p),u16(p+2));
+        if(!dms&&msg==0x004D&&t==0x19&&l==29) {
+            if(p[6]) printf("LTE NETWORK FORBIDDEN=%u\n",p[7]);
+            if(p[16]) printf("LTE REGISTRATION REJECT DOMAIN=%u CAUSE=%u\n",p[17],p[18]);
+            else puts("LTE REGISTRATION REJECT CAUSE NOT AVAILABLE");
+            if(p[19]) printf("LTE PLMN=%.3s-%.2s\n",(const char *)(p+20),(const char *)(p+23));
+        }
         if(!dms&&msg==0x0034&&t==0x11&&l==2)
             printf("RAT MODE MASK=0x%04X\n",u16(p));
         if((dms||msg==0x0034)&&t==(dms?0x10:0x15)&&l==8) lte=p;
@@ -124,7 +134,7 @@ static int query(void *svc,get_any_fn any,init_fn init,raw_fn raw,
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     alarm(240);
-    puts("MF601SLT QMI PROBE v3 - DEFAULT READ ONLY");
+    puts("MF601SLT QMI PROBE v4 - DEFAULT READ ONLY");
     void *services=dlopen("/system/vendor/lib/libqmiservices.so",RTLD_NOW);
     if(!services){printf("LOAD SERVICES: %s\n",dlerror());return 2;}
     void *cci=dlopen("/system/vendor/lib/libqmi_cci.so",RTLD_NOW);
@@ -137,13 +147,22 @@ int main(int argc,char **argv) {
     release_fn release=(release_fn)dlsym(cci,"qmi_client_release");
     if(!dms||!nas||!any||!init||!raw||!release){puts("MISSING QMI EXPORT");return 2;}
     void *ns=nas(1,0x72,6);
-    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g]");return 2;}
+    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network]");return 2;}
     if(argc==2) {
         if(!strcmp(argv[1],"--scan")||!strcmp(argv[1],"--scan-lte")) {
             unsigned char req[]={0x10,1,0,4};
             unsigned len=!strcmp(argv[1],"--scan-lte")?sizeof(req):0;
             puts("Network scan may temporarily interrupt service; no preference changes.");
             return query(ns,any,init,raw,release,0x0021,0,"NAS NETWORK SCAN",req,len,180000);
+        }
+        if(!strcmp(argv[1],"--select-win")||!strcmp(argv[1],"--select-volna")||!strcmp(argv[1],"--auto-network")) {
+            unsigned char req[]={0x16,5,0,1,250,0,32,0,0x17,1,0,0};
+            if(!strcmp(argv[1],"--select-volna")) req[6]=60;
+            if(!strcmp(argv[1],"--auto-network")) {req[3]=0;req[4]=0;req[6]=0;}
+            puts("Temporary network preference only. Operator authorization is unchanged.");
+            int rc=query(ns,any,init,raw,release,0x0033,0,"NAS SET NETWORK PREFERENCE",req,sizeof(req),30000);
+            if(rc)return rc;
+            return query(ns,any,init,raw,release,0x0034,0,"NAS VERIFY NETWORK PREFERENCE",NULL,0,5000);
         }
         if(!strcmp(argv[1],"--lte-temporary")||!strcmp(argv[1],"--restore-3g4g")) {
             unsigned char req[]={0x11,2,0,0x10,0,0x17,1,0,0};
