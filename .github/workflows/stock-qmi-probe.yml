@@ -11,12 +11,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Android NDK r25c (API 19)
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;25.2.9519653"
+          set -euo pipefail
+          archive="$RUNNER_TEMP/android-ndk-r25c-linux.zip"
+          curl --fail --location --retry 3 --output "$archive" https://dl.google.com/android/repository/android-ndk-r25c-linux.zip
+          echo "53af80a1cce9144025b81c78c8cd556bff42bd0e  $archive" | sha1sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          rm "$archive"
+          echo "NDK_ROOT=$RUNNER_TEMP/android-ndk-r25c" >> "$GITHUB_ENV"
+          test -x "$RUNNER_TEMP/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi19-clang"
       - name: Compile ARMv7 Android diagnostic
         run: |
           set -euo pipefail
-          toolchain="$ANDROID_HOME/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          toolchain="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
           mkdir -p out
           "$toolchain/armv7a-linux-androideabi19-clang" -std=c99 -Wall -Wextra -Werror -O2 -fPIE -pie -Wl,--hash-style=sysv stock/qmi_probe.c -ldl -o out/qmi_probe
           "$toolchain/llvm-readelf" -h -l -d out/qmi_probe | tee out/ELF.txt
