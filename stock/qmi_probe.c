@@ -30,7 +30,7 @@ static void mask(const char *label, const unsigned char *p) {
     for(unsigned i=0;i<64;i++) if((v>>i)&1) printf(" B%u",i+1);
     printf("\nB20: %s\n",(v&(1ULL<<19))?"YES":"NO");
 }
-static int parse(const unsigned char *b,unsigned n,int dms) {
+static int parse(const unsigned char *b,unsigned n,int dms,unsigned msg) {
     unsigned off=0, result_seen=0; int success=0;
     const unsigned char *lte=NULL,*ext=NULL; unsigned extlen=0;
     while(off<n) {
@@ -46,11 +46,29 @@ static int parse(const unsigned char *b,unsigned n,int dms) {
             success=u16(p)==0&&u16(p+2)==0;
             printf("QMI RESULT=%u ERROR=%u\n",u16(p),u16(p+2));
         }
-        if(t==(dms?0x10:0x15)&&l==8) lte=p;
+        if((dms||msg==0x0034)&&t==(dms?0x10:0x15)&&l==8) lte=p;
+        if(!dms&&msg==0x0024&&t==1&&l>=5&&l==5u+p[4]) {
+            printf("REGISTRATION=%u CS_ATTACH=%u PS_ATTACH=%u NETWORK_TYPE=%u\n",p[0],p[1],p[2],p[3]);
+            printf("RADIO INTERFACES:");
+            for(unsigned i=0;i<p[4];i++) printf(" %u",p[5+i]);
+            puts("");
+        }
+        if(!dms&&msg==0x0031&&t==1&&l>=1&&l==1u+5u*p[0]) {
+            for(unsigned i=0;i<p[0];i++) {
+                const unsigned char *e=p+1+5*i;
+                printf("RF RADIO=%u BAND_CLASS=%u CHANNEL=%u\n",e[0],u16(e+1),u16(e+3));
+            }
+        }
+        if(!dms&&msg==0x004F&&t==0x14&&l==6) {
+            printf("LTE RSSI=%d dBm RSRQ=%d dB RSRP=%d dBm SNR=%.1f dB\n",
+                   (int)(int8_t)p[0],(int)(int8_t)p[1],(int)(int16_t)u16(p+2),
+                   (double)(int16_t)u16(p+4)/10.0);
+        }
         if(dms&&t==0x12){ext=p;extlen=l;}
         off+=l;
     }
     if(result_seen!=1||!success){puts("QMI REQUEST FAILED");return 1;}
+    if(!dms&&msg!=0x0034) return 0;
     if(lte) mask(dms?"DMS LTE CAPABILITY":"NAS LTE PREFERENCE",lte);
     else puts("LTE MASK TLV NOT RETURNED");
     if(ext&&extlen>=2&&extlen==2+2u*u16(ext)){
@@ -61,14 +79,14 @@ static int parse(const unsigned char *b,unsigned n,int dms) {
     return lte?0:1;
 }
 static int query(void *svc,get_any_fn any,init_fn init,raw_fn raw,
-                 release_fn release,unsigned msg,int dms) {
+                 release_fn release,unsigned msg,int dms,const char *name) {
     /* qmi_service_info is five unsigned words in Qualcomm CCI.
        Extra aligned storage keeps older ABI differences bounded. */
     uint64_t info[32]={0};
     void *client=NULL;
     unsigned char response[8192]={0},empty=0;
     unsigned n=0;
-    printf("\n%s (0x%04X)\n",dms?"DMS GET BAND CAPABILITIES":"NAS GET SYSTEM SELECTION PREFERENCE",msg);
+    printf("\n%s (0x%04X)\n",name,msg);
     if(!svc){puts("SERVICE OBJECT VERSION MISMATCH");return 1;}
     int rc=any(svc,info);
     printf("GET SERVICE: %d\n",rc);
@@ -78,14 +96,14 @@ static int query(void *svc,get_any_fn any,init_fn init,raw_fn raw,
     if(rc||!client)return 1;
     rc=raw(client,msg,&empty,0,response,sizeof(response),&n,5000);
     printf("TRANSPORT: %d RESPONSE LENGTH: %u\n",rc,n);
-    int ret=rc||n>sizeof(response)?1:parse(response,n,dms);
+    int ret=rc||n>sizeof(response)?1:parse(response,n,dms,msg);
     printf("CLIENT RELEASE: %d\n",release(client));
     return ret;
 }
 int main(void) {
     setvbuf(stdout,NULL,_IONBF,0);
-    alarm(35);
-    puts("MF601SLT QMI PROBE v1 - READ ONLY");
+    alarm(90);
+    puts("MF601SLT QMI PROBE v2 - READ ONLY");
     void *services=dlopen("/system/vendor/lib/libqmiservices.so",RTLD_NOW);
     if(!services){printf("LOAD SERVICES: %s\n",dlerror());return 2;}
     void *cci=dlopen("/system/vendor/lib/libqmi_cci.so",RTLD_NOW);
@@ -97,8 +115,14 @@ int main(void) {
     raw_fn raw=(raw_fn)dlsym(cci,"qmi_client_send_raw_msg_sync");
     release_fn release=(release_fn)dlsym(cci,"qmi_client_release");
     if(!dms||!nas||!any||!init||!raw||!release){puts("MISSING QMI EXPORT");return 2;}
-    int a=query(dms(1,0x24,6),any,init,raw,release,0x0045,1);
-    int b=query(nas(1,0x72,6),any,init,raw,release,0x0034,0);
+    int a=query(dms(1,0x24,6),any,init,raw,release,0x0045,1,"DMS GET BAND CAPABILITIES");
+    int b=query(nas(1,0x72,6),any,init,raw,release,0x0034,0,"NAS GET SYSTEM SELECTION PREFERENCE");
+    void *ns=nas(1,0x72,6);
+    int c=query(ns,any,init,raw,release,0x0024,0,"NAS GET SERVING SYSTEM");
+    int d=query(ns,any,init,raw,release,0x0031,0,"NAS GET RF BAND INFORMATION");
+    int e=query(ns,any,init,raw,release,0x004F,0,"NAS GET SIGNAL INFO");
+    int f=query(ns,any,init,raw,release,0x004D,0,"NAS GET SYSTEM INFO");
+    int g=query(ns,any,init,raw,release,0x0043,0,"NAS GET CELL LOCATION INFO");
     puts("END - no NV writes");
-    return a||b;
+    return a||b||c||d||e||f||g;
 }
