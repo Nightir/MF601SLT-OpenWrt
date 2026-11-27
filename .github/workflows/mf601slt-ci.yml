@@ -1,0 +1,95 @@
+name: MF601SLT experimental OpenWrt (NO FLASH)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/mf601slt-ci.yml'
+      - 'source/**'
+      - 'tools/**'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Select source validation or experimental compilation'
+        type: choice
+        required: true
+        default: validate
+        options: [validate, build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mf601slt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate board source only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python
+        run: python3 -m py_compile tools/apply_to_repo.py
+      - name: Clone upstream, no writes to device
+        run: git clone --depth 1 https://github.com/akbar-npj/msm8916-openwrt.git upstream
+      - name: Integrate board draft
+        run: python3 tools/apply_to_repo.py "$GITHUB_WORKSPACE/upstream"
+      - name: Verify patch and board registration
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          git diff --check
+          test -s diffconfigs/mf601slt
+          grep -F 'CONFIG_TARGET_msm89xx_msm8916_DEVICE_generic-mf601slt=y' diffconfigs/mf601slt
+          grep -F 'TARGET_DEVICES += generic-mf601slt' msm89xx/image/msm8916.mk
+          grep -F 'msm8916-generic-mf601slt.dtb' msm89xx/patches/801-arm64-dts-qcom-add-devices-makefile.patch
+          bash tests/board-profile/run.sh
+      - name: Show upstream commit
+        if: always()
+        working-directory: upstream
+        run: git rev-parse HEAD
+
+  build:
+    name: Compile untested image (DO NOT FLASH)
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h /
+      - name: Clone upstream
+        run: git clone --depth 1 https://github.com/akbar-npj/msm8916-openwrt.git upstream
+      - name: Integrate board draft
+        run: python3 tools/apply_to_repo.py "$GITHUB_WORKSPACE/upstream"
+      - name: Prepare toolchain (upstream Docker manager)
+        working-directory: upstream
+        run: ./build.sh prepare
+      - name: Check prepared tree
+        working-directory: upstream
+        run: ./build.sh guard
+      - name: Compile MF601SLT
+        working-directory: upstream
+        run: ./build.sh build mf601slt
+      - name: Label output as untested
+        if: success()
+        run: |
+          printf '%s\n' 'EXPERIMENTAL, NOT SAFE TO FLASH' 'EDL, LCD, BATTERY, LTE AND SIM UNVERIFIED' > upstream/openwrt/bin/targets/msm89xx/msm8916/DO_NOT_FLASH.txt
+      - name: Upload diagnostic build outputs only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MF601SLT-EXPERIMENTAL-DO-NOT-FLASH
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            upstream/openwrt/bin/targets/msm89xx/msm8916/DO_NOT_FLASH.txt
+            upstream/openwrt/bin/targets/msm89xx/msm8916/*mf601slt*squashfs-boot.img
+            upstream/openwrt/bin/targets/msm89xx/msm8916/*mf601slt*squashfs-system.img
+            upstream/openwrt/bin/targets/msm89xx/msm8916/*mf601slt*.manifest
