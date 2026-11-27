@@ -1,0 +1,32 @@
+name: MF601SLT stock QMI probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Android NDK r25c (API 19)
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;25.2.9519653"
+      - name: Compile ARMv7 Android diagnostic
+        run: |
+          set -euo pipefail
+          toolchain="$ANDROID_HOME/ndk/25.2.9519653/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p out
+          "$toolchain/armv7a-linux-androideabi19-clang" -std=c99 -Wall -Wextra -Werror -O2 -fPIE -pie -Wl,--hash-style=sysv stock/qmi_probe.c -ldl -o out/qmi_probe
+          "$toolchain/llvm-readelf" -h -l -d out/qmi_probe | tee out/ELF.txt
+          grep -q 'ARM' out/ELF.txt
+          grep -q '/system/bin/linker' out/ELF.txt
+          (cd out && sha256sum qmi_probe > SHA256SUMS.txt)
+          cp stock/qmi_probe.c out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MF601SLT-QMI-PROBE-ARMV7
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
