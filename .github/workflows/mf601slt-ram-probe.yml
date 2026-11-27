@@ -1,0 +1,76 @@
+name: MF601SLT RAM probe (NO FLASH)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mf601slt-ram-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Build and verify isolated RAM diagnostic image
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check source scripts
+        run: python3 -m py_compile tools/apply_to_repo.py tools/prepare_ram_probe.py tools/check_ram_image.py
+      - name: Free disk space and install DTB inspector
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler
+          sudo apt-get clean
+          df -h /
+      - name: Fetch pinned upstream
+        run: |
+          git init upstream
+          git -C upstream remote add origin https://github.com/akbar-npj/msm8916-openwrt.git
+          git -C upstream fetch --depth 1 origin fbc434cadcc603a4c2e3717b8c89988345358322
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream rev-parse HEAD
+      - name: Integrate RAM-only board
+        run: |
+          python3 tools/apply_to_repo.py "$GITHUB_WORKSPACE/upstream"
+          python3 tools/prepare_ram_probe.py "$GITHUB_WORKSPACE/upstream"
+          bash -n upstream/openwrt-overlay/target/linux/generic/other-files/init
+          git -C upstream diff --check
+          bash upstream/tests/board-profile/run.sh --root "$GITHUB_WORKSPACE/upstream"
+      - name: Install upstream hooks
+        working-directory: upstream
+        run: |
+          sh scripts/install-hooks.sh
+          test "$(git config core.hooksPath)" = '.githooks'
+      - name: Prepare toolchain
+        working-directory: upstream
+        run: ./build.sh prepare
+      - name: Check prepared tree
+        working-directory: upstream
+        run: ./build.sh guard
+      - name: Compile RAM probe
+        working-directory: upstream
+        run: ./build.sh build mf601slt
+      - name: Verify image before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=upstream/openwrt/bin/targets/msm89xx/msm8916
+          shopt -s nullglob
+          images=("$out"/*mf601slt*initramfs-boot.img)
+          test "${#images[@]}" -eq 1
+          mkdir -p probe-artifact
+          python3 tools/check_ram_image.py "${images[0]}" upstream/openwrt-overlay/target/linux/generic/other-files/init | tee probe-artifact/VERIFICATION.txt
+          cp "${images[0]}" probe-artifact/MF601SLT_RAM_PROBE_DO_NOT_FLASH.img
+          git -C upstream rev-parse HEAD > probe-artifact/UPSTREAM_COMMIT.txt
+          printf '%s\n' 'DIAGNOSTIC ONLY: DO NOT FLASH.' 'NO CONFIRMED RAM LAUNCH METHOD. NO HARDWARE TEST.' 'eMMC, modem and WiFi disabled. No LuCI or normal services.' > probe-artifact/DO_NOT_FLASH.txt
+      - name: Upload only verified diagnostic output
+        uses: actions/upload-artifact@v4
+        with:
+          name: MF601SLT-RAM-PROBE-DO-NOT-FLASH
+          retention-days: 14
+          if-no-files-found: error
+          path: probe-artifact/
