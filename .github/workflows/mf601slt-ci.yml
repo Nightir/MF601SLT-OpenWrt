@@ -68,6 +68,11 @@ jobs:
         run: git clone --depth 1 https://github.com/akbar-npj/msm8916-openwrt.git upstream
       - name: Integrate board draft
         run: python3 tools/apply_to_repo.py "$GITHUB_WORKSPACE/upstream"
+      - name: Install upstream Git hooks required by build guard
+        working-directory: upstream
+        run: |
+          sh scripts/install-hooks.sh
+          test "$(git config core.hooksPath)" = '.githooks'
       - name: Prepare toolchain (upstream Docker manager)
         working-directory: upstream
         run: ./build.sh prepare
