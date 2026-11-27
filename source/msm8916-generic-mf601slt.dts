@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MF601SLT_CT_V01 / HW1.3, Qualcomm MSM8916, 512 MB, 4 GB eMMC.
+ * DRAFT PORT — UNTESTED, NOT SAFE TO FLASH.
+ * Based on stock boot.img DTB. Display/charger deliberately unimplemented.
+ */
+/dts-v1/;
+#include "msm8916-ufi.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+
+/ {
+    model = "MF601SLT_CT_V01 4G MiFi (experimental)";
+    compatible = "mf601slt,generic", "qcom,msm8916";
+};
+
+/* Vendor GPIO software controls; states require independent power-on testing. */
+&{/leds} {
+    /delete-node/ led-r;
+    /delete-node/ led-g;
+    /delete-node/ led-b;
+    led-sim-en {
+        label = "SIM_EN";
+        gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+        default-state = "off";
+        retain-state-suspended;
+    };
+    led-sim-sel {
+        label = "SIM_SEL";
+        gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+        default-state = "on";
+        retain-state-suspended;
+    };
+    led-esim-sel {
+        label = "ESIM_SEL";
+        gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+        default-state = "off";
+        retain-state-suspended;
+    };
+    led-esim2-sel {
+        label = "ESIM2_SEL";
+        gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
+        default-state = "off";
+        retain-state-suspended;
+    };
+};
+&gpio_leds_default {
+    pins = "gpio24", "gpio49", "gpio50", "gpio51";
+};
+/* Stock: reset GPIO34. Polarity and bias not field-tested. */
+&button_restart {
+    gpios = <&tlmm 34 GPIO_ACTIVE_LOW>;
+};
+&button_default {
+    pins = "gpio34";
+    bias-pull-up;
+};
+/* Stock WPS: GPIO107. Event remapped; verify hardware button. */
+&{/gpio-keys} {
+    key-mf601slt-wps {
+        label = "key_wps";
+        gpios = <&tlmm 107 GPIO_ACTIVE_LOW>;
+        linux,code = <KEY_WPS_BUTTON>;
+        debounce-interval = <60>;
+    };
+};
+/* TODO ST7735S 128x128 on SPI3, NOT SPI5: port mainline DRM driver.
+ * TODO Battery chemistry, charge limit and PM8916 extcon.
+ * TODO Modem A2/bam, SIM cold-boot behavior, GPIO LEDs.
+ */
