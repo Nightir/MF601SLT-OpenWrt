@@ -7,6 +7,7 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <pthread.h>
 
 typedef void *(*service_fn)(int,int,int);
 typedef int (*get_any_fn)(void *,void *);
@@ -158,10 +159,72 @@ static int query(void *svc,get_any_fn any,init_fn init,raw_fn raw,
     printf("CLIENT RELEASE: %d\n",release(client));
     return ret;
 }
+
+/* PDC selected configuration: the acknowledgement is not the result.
+ * The separate indication is captured before releasing the client. */
+static pthread_mutex_t pdc_mutex=PTHREAD_MUTEX_INITIALIZER;
+static unsigned char pdc_ind[1024];
+static unsigned pdc_ind_len;
+static void pdc_cb(void *client,unsigned msg,void *buf,unsigned len,void *ctx) {
+    (void)client;(void)ctx;
+    if(msg!=0x22||!buf||!len||len>sizeof(pdc_ind)) return;
+    pthread_mutex_lock(&pdc_mutex);
+    if(!pdc_ind_len) {memcpy(pdc_ind,buf,len);pdc_ind_len=len;}
+    pthread_mutex_unlock(&pdc_mutex);
+}
+static int pdc_selected(void *svc,get_any_fn any,init_fn init,raw_fn raw,release_fn release,unsigned type) {
+    uint64_t info[32]={0};void *client=NULL;
+    unsigned char req[]={1,4,0,0,0,0,0,0x10,4,0,0,0,0,0};
+    unsigned char resp[1024]={0},ind[1024]={0};
+    unsigned n=0,in=0,token=71+type;
+    req[3]=(unsigned char)type; req[10]=(unsigned char)token;
+    printf("\nPDC GET SELECTED CONFIG %s (0x0022)\n",type?"SOFTWARE":"PLATFORM");
+    if(!svc){puts("PDC SERVICE OBJECT NOT AVAILABLE");return 1;}
+    int rc=any(svc,info);printf("GET SERVICE: %d\n",rc);if(rc)return 1;
+    pthread_mutex_lock(&pdc_mutex);pdc_ind_len=0;pthread_mutex_unlock(&pdc_mutex);
+    rc=init(info,svc,pdc_cb,NULL,NULL,&client);
+    printf("CLIENT INIT: %d\n",rc);if(rc||!client)return 1;
+    rc=raw(client,0x22,req,sizeof(req),resp,sizeof(resp),&n,5000);
+    printf("TRANSPORT: %d RESPONSE LENGTH: %u\n",rc,n);
+    if(rc||n>sizeof(resp)||parse(resp,n,0,0x22)) {release(client);return 1;}
+    for(unsigned i=0;i<15;i++){
+        pthread_mutex_lock(&pdc_mutex);in=pdc_ind_len;if(in)memcpy(ind,pdc_ind,in);pthread_mutex_unlock(&pdc_mutex);
+        if(in)break;
+        sleep(1);
+    }
+    printf("CLIENT RELEASE: %d\n",release(client));
+    if(!in){puts("PDC INDICATION TIMEOUT");return 1;}
+    unsigned off=0,result=65535,seen=0,token_ok=0;
+    const unsigned char *active=NULL,*pending=NULL;unsigned al=0,pl=0;
+    while(off<in) {
+        if(in-off<3)return 1;
+        unsigned t=ind[off],l=u16(ind+off+1);off+=3;
+        if(l>in-off)return 1;
+        const unsigned char *p=ind+off;
+        printf("IND TLV 0x%02X LEN %u:",t,l);
+        for(unsigned j=0;j<l;j++)printf(" %02X",p[j]);
+        puts("");
+        if(t==1&&l==2){result=u16(p);seen++;}
+        if(t==0x10&&l==4&&p[0]==token&&!p[1]&&!p[2]&&!p[3])token_ok=1;
+        if(t==0x11&&l>=1&&l==1u+p[0]){active=p+1;al=p[0];}
+        if(t==0x12&&l>=1&&l==1u+p[0]){pending=p+1;pl=p[0];}
+        off+=l;
+    }
+    printf("PDC INDICATION RESULT=%u TOKEN_MATCH=%u\n",result,token_ok);
+    if(seen!=1||result||!token_ok)return 1;
+    const unsigned char *ids[]={active,pending};unsigned lens[]={al,pl};
+    for(unsigned k=0;k<2;k++){
+        printf("%s ID: ",k?"PENDING":"ACTIVE");
+        if(!ids[k]||!lens[k])puts("(none returned)");
+        else {for(unsigned j=0;j<lens[k];j++)putchar(ids[k][j]>=32&&ids[k][j]<=126?ids[k][j]:'.');puts("");}
+    }
+    return 0;
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     alarm(240);
-    puts("MF601SLT QMI PROBE v6 - DEFAULT READ ONLY");
+    puts("MF601SLT QMI PROBE v7 - DEFAULT READ ONLY");
     void *services=dlopen("/system/vendor/lib/libqmiservices.so",RTLD_NOW);
     if(!services){printf("LOAD SERVICES: %s\n",dlerror());return 2;}
     void *cci=dlopen("/system/vendor/lib/libqmi_cci.so",RTLD_NOW);
@@ -174,8 +237,16 @@ int main(int argc,char **argv) {
     release_fn release=(release_fn)dlsym(cci,"qmi_client_release");
     if(!dms||!nas||!any||!init||!raw||!release){puts("MISSING QMI EXPORT");return 2;}
     void *ns=nas(1,0x72,6);
-    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network | --band-b1 | --band-b3 | --band-b5 | --test-b8 | --restore-bands]");return 2;}
+    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network | --band-b1 | --band-b3 | --band-b5 | --test-b8 | --restore-bands | --pdc-selected]");return 2;}
     if(argc==2) {
+        if(!strcmp(argv[1],"--pdc-selected")) {
+            service_fn pdc=(service_fn)dlsym(services,"pdc_get_service_object_internal_v01");
+            if(!pdc){puts("PDC EXPORT NOT AVAILABLE");return 1;}
+            void *ps=pdc(1,6,6);
+            int a=pdc_selected(ps,any,init,raw,release,0);
+            int b=pdc_selected(ps,any,init,raw,release,1);
+            puts("END - PDC query only");return a||b;
+        }
         if(!strcmp(argv[1],"--band-b1")||!strcmp(argv[1],"--band-b3")||
            !strcmp(argv[1],"--band-b5")||!strcmp(argv[1],"--test-b8")||!strcmp(argv[1],"--restore-bands")) {
             const uint64_t factory=0x95ULL;
