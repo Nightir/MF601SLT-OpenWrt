@@ -161,7 +161,7 @@ static int query(void *svc,get_any_fn any,init_fn init,raw_fn raw,
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     alarm(240);
-    puts("MF601SLT QMI PROBE v5 - DEFAULT READ ONLY");
+    puts("MF601SLT QMI PROBE v6 - DEFAULT READ ONLY");
     void *services=dlopen("/system/vendor/lib/libqmiservices.so",RTLD_NOW);
     if(!services){printf("LOAD SERVICES: %s\n",dlerror());return 2;}
     void *cci=dlopen("/system/vendor/lib/libqmi_cci.so",RTLD_NOW);
@@ -174,18 +174,20 @@ int main(int argc,char **argv) {
     release_fn release=(release_fn)dlsym(cci,"qmi_client_release");
     if(!dms||!nas||!any||!init||!raw||!release){puts("MISSING QMI EXPORT");return 2;}
     void *ns=nas(1,0x72,6);
-    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network | --band-b1 | --band-b3 | --band-b5 | --restore-bands]");return 2;}
+    if(argc>2) {puts("Usage: qmi_probe [--scan | --scan-lte | --lte-temporary | --restore-3g4g | --select-win | --select-volna | --auto-network | --band-b1 | --band-b3 | --band-b5 | --test-b8 | --restore-bands]");return 2;}
     if(argc==2) {
         if(!strcmp(argv[1],"--band-b1")||!strcmp(argv[1],"--band-b3")||
-           !strcmp(argv[1],"--band-b5")||!strcmp(argv[1],"--restore-bands")) {
+           !strcmp(argv[1],"--band-b5")||!strcmp(argv[1],"--test-b8")||!strcmp(argv[1],"--restore-bands")) {
             const uint64_t factory=0x95ULL;
             int restore=!strcmp(argv[1],"--restore-bands");
-            uint64_t target=restore?factory:!strcmp(argv[1],"--band-b1")?1ULL:!strcmp(argv[1],"--band-b3")?4ULL:16ULL;
+            int test_b8=!strcmp(argv[1],"--test-b8");
+            uint64_t target=restore?factory:test_b8?0x80ULL:!strcmp(argv[1],"--band-b1")?1ULL:!strcmp(argv[1],"--band-b3")?4ULL:16ULL;
             if(query(dms(1,0x24,6),any,init,raw,release,0x0045,1,"DMS CHECK CAPABILITY",NULL,0,5000)) return 1;
             if(query(ns,any,init,raw,release,0x0034,0,"NAS CHECK CURRENT PREFERENCE",NULL,0,5000)) return 1;
-            if((reported_preference&~factory)||(!restore&&(target&~reported_capability))) {
+            if((reported_preference&~factory)||(target&~factory)||(!restore&&!test_b8&&(target&~reported_capability))) {
                 puts("REFUSED: unsupported target or unexpected existing mask");return 1;
             }
+            if(test_b8) puts("B8 experiment: factory mask includes B8, but DMS may not report support. Restore with --restore-bands. No new bands added.");
             if(reported_preference==target) {puts("BAND MASK ALREADY SET");return 0;}
             unsigned char req[]={0x15,8,0,0,0,0,0,0,0,0,0,0x17,1,0,0};
             for(unsigned i=0;i<8;i++) req[3+i]=(unsigned char)(target>>(8*i));
